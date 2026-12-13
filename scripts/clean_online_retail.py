@@ -4,8 +4,10 @@ Utility to clean and normalize the Online Retail dataset.
 Steps applied:
 - loads the raw CSV with explicit dtypes
 - trims string columns and normalizes casing
-- filters cancelled invoices (InvoiceNo starting with 'C')
 - drops duplicate rows
+- subtracts each cancellation (InvoiceNo starting with 'C') from the sale it
+  reverses, then drops the cancellation rows; dropping only the cancellation
+  would leave the reversed sale in the data and overstate revenue
 - removes records with non-positive quantity or unit price
 - coerces CustomerID into nullable integers
 - fills missing descriptions with a placeholder
@@ -24,8 +26,8 @@ from typing import Any, Dict
 import pandas as pd
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-RAW_DATA_PATH = PROJECT_ROOT / "online_retail.csv"
 OUTPUT_DIR = PROJECT_ROOT / "data"
+RAW_DATA_PATH = OUTPUT_DIR / "online_retail.csv"
 OUTPUT_CSV = OUTPUT_DIR / "online_retail_cleaned.csv"
 OUTPUT_PARQUET = OUTPUT_DIR / "online_retail_cleaned.parquet"
 
@@ -36,6 +38,9 @@ class CleaningSummary:
     cleaned_rows: int
     dropped_duplicates: int
     dropped_cancelled: int
+    dropped_reversed_sales: int
+    reduced_sales: int
+    unmatched_cancelled: int
     dropped_non_positive: int
     missing_description_before: int
     missing_description_after: int
@@ -69,6 +74,61 @@ def load_dataset() -> pd.DataFrame:
     return df
 
 
+def net_cancellations(
+    sales: pd.DataFrame, cancellations: pd.DataFrame
+) -> tuple[pd.DataFrame, int, int, int]:
+    """
+    Subtract cancelled quantities from the sales they reverse.
+
+    A cancellation is matched to earlier sales with the same customer, product
+    and unit price, newest first. Returns the sales that still have quantity
+    left, plus the number of sales fully reversed, the number partly reduced,
+    and the number of cancellations not fully matched (no customer, or the
+    original sale predates the dataset).
+    """
+    key = ["CustomerID", "StockCode", "UnitPrice"]
+    cancellations = cancellations.sort_values("InvoiceDate", kind="stable")
+    cancelled_keys = pd.MultiIndex.from_frame(cancellations[key])
+    candidates = sales[
+        sales["CustomerID"].notna()
+        & pd.MultiIndex.from_frame(sales[key]).isin(cancelled_keys)
+    ].sort_values("InvoiceDate", kind="stable")
+
+    open_sales: Dict[tuple, list] = {}
+    for index, row in zip(
+        candidates.index,
+        candidates[key + ["InvoiceDate", "Quantity"]].itertuples(index=False, name=None),
+    ):
+        open_sales.setdefault(row[:3], []).append([index, row[3], row[4]])
+
+    unmatched = 0
+    for customer, code, price, date, quantity in cancellations[
+        key + ["InvoiceDate", "Quantity"]
+    ].itertuples(index=False, name=None):
+        remaining = -quantity
+        for sale in reversed(open_sales.get((customer, code, price), [])):
+            if remaining == 0:
+                break
+            if sale[1] > date:
+                continue
+            taken = min(remaining, sale[2])
+            sale[2] -= taken
+            remaining -= taken
+        unmatched += remaining > 0
+
+    quantity_left = pd.Series(
+        {sale[0]: sale[2] for group in open_sales.values() for sale in group},
+        dtype="int64",
+    )
+    original = sales.loc[quantity_left.index, "Quantity"]
+    reversed_count = int((quantity_left == 0).sum())
+    reduced_count = int(((quantity_left > 0) & (quantity_left < original)).sum())
+
+    sales = sales.copy()
+    sales.loc[quantity_left.index, "Quantity"] = quantity_left
+    return sales[sales["Quantity"] > 0].copy(), reversed_count, reduced_count, unmatched
+
+
 def clean_dataset(df: pd.DataFrame) -> tuple[pd.DataFrame, CleaningSummary]:
     raw_rows = len(df)
     missing_description_before = df["Description"].isna().sum()
@@ -84,8 +144,13 @@ def clean_dataset(df: pd.DataFrame) -> tuple[pd.DataFrame, CleaningSummary]:
     # Fill missing description with a clear placeholder
     df["Description"] = df["Description"].fillna("UNKNOWN PRODUCT")
 
-    # Remove cancelled invoices (InvoiceNo starting with 'C')
+    # Drop perfect duplicates first so a repeated cancellation is not applied twice
+    duplicate_count = int(df.duplicated().sum())
+    df = df.drop_duplicates().copy()
+
+    # Set cancelled invoices (InvoiceNo starting with 'C') aside for netting below
     cancelled_mask = df["InvoiceNo"].str.startswith("C", na=False)
+    cancellations = df.loc[cancelled_mask]
     df = df.loc[~cancelled_mask].copy()
     cancelled_count = int(cancelled_mask.sum())
 
@@ -94,9 +159,9 @@ def clean_dataset(df: pd.DataFrame) -> tuple[pd.DataFrame, CleaningSummary]:
     non_positive_count = int(non_positive_mask.sum())
     df = df.loc[~non_positive_mask].copy()
 
-    # Drop perfect duplicates
-    duplicate_count = int(df.duplicated().sum())
-    df = df.drop_duplicates().copy()
+    df, reversed_count, reduced_count, unmatched_count = net_cancellations(
+        df, cancellations
+    )
 
     # Normalize CustomerID to nullable integers
     df["CustomerID"] = pd.to_numeric(df["CustomerID"], errors="coerce").astype(
@@ -114,6 +179,9 @@ def clean_dataset(df: pd.DataFrame) -> tuple[pd.DataFrame, CleaningSummary]:
         cleaned_rows=len(df),
         dropped_duplicates=duplicate_count,
         dropped_cancelled=cancelled_count,
+        dropped_reversed_sales=reversed_count,
+        reduced_sales=reduced_count,
+        unmatched_cancelled=unmatched_count,
         dropped_non_positive=non_positive_count,
         missing_description_before=int(missing_description_before),
         missing_description_after=int(df["Description"].isna().sum()),
